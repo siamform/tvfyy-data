@@ -1,0 +1,1 @@
+{"name":"tvfyy-data","private":true,"type":"module","engines":{"node":">=20"},"scripts":{"build":"node scripts/build.mjs","build:matches":"node scripts/build.mjs --matches"}}
