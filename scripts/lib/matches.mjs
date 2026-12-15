@@ -1,7 +1,7 @@
 // Fixtures, live scores and broadcasters from ESPN's public scoreboard API (no key, CORS-enabled).
 // Same source VyseTV uses. Only metadata is collected here, never streams.
 
-import { getJson, pool, cleanText, cleanUrl, slugify, normName } from "./util.mjs";
+import { getJson, pool, cleanText, cleanUrl, slugify, normName, fetchWithTimeout, UA } from "./util.mjs";
 
 const BASE = "https://site.api.espn.com/apis/site/v2/sports";
 
@@ -118,6 +118,21 @@ export async function buildMatches({ nameIndex = new Map(), daysBack = 1, daysAh
   const matches = [...byId.values()]
     .filter((m) => m.state !== "finished" || new Date(m.start).getTime() > cutoff)
     .sort((a, b) => rank[a.state] - rank[b.state] || (a.state === "finished" ? -1 : 1) * (new Date(a.start) - new Date(b.start)));
+
+  // Drop logo URLs that the CDN no longer serves (ESPN returns 404 for many cricket team ids),
+  // so clients show their placeholder instead of a broken image. Network errors keep the URL.
+  const logos = [...new Set(matches.flatMap((m) => [m.home?.logo, m.away?.logo, m.league?.logo]).filter(Boolean))];
+  const dead = new Set();
+  await pool(logos, 16, async (url) => {
+    try {
+      const r = await fetchWithTimeout(url, { method: "HEAD", headers: { "user-agent": UA } }, 6000);
+      if (r.status === 404 || r.status === 410 || r.status === 403) dead.add(url);
+    } catch { /* unknown: keep */ }
+  });
+  for (const m of matches) {
+    for (const s of [m.home, m.away, m.league]) if (s?.logo && dead.has(s.logo)) s.logo = null;
+  }
+  log(`logos: ${logos.length} checked, ${dead.size} dead removed`);
 
   log(`matches: ${matches.length} (${matches.filter((m) => m.state === "live").length} live), source errors: ${errors.length}`);
   return { matches, errors: errors.slice(0, 50) };
