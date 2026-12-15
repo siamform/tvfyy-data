@@ -59,12 +59,19 @@ async function fetchChain(url, headers, signal) {
  */
 export async function probeStream(url, opts = {}) {
   // One deadline for the whole probe (headers + body + variant). Prevents slow-trickle hangs (CWE-400).
+  const deadline = opts.deadlineMs || 15000;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), opts.deadlineMs || 15000);
+  const timer = setTimeout(() => ctrl.abort(), deadline);
+  let hard;
+  // Hard cap even if a socket ignores the abort signal (DNS/TLS stalls).
+  const cap = new Promise((resolve) => {
+    hard = setTimeout(() => resolve({ state: "fail", web: false, code: 0, reason: "TIMEOUT" }), deadline + 2000);
+  });
   try {
-    return await probeInner(url, opts, ctrl.signal);
+    return await Promise.race([probeInner(url, opts, ctrl.signal), cap]);
   } finally {
     clearTimeout(timer);
+    clearTimeout(hard);
     ctrl.abort();
   }
 }

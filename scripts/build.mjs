@@ -115,7 +115,18 @@ async function main() {
     `<!doctype html><meta charset="utf-8"><title>TVfyy data</title><body style="font-family:system-ui;padding:2rem"><h1>TVfyy public data</h1><p>Generated ${manifest.generatedAt}. ${manifest.channels.count} channels (${manifest.channels.web} web-playable), ${manifest.matches.count} matches.</p><ul>${manifest.files.map((f) => `<li><a href="v1/${f}">v1/${f}</a></li>`).join("")}<li><a href="v1/manifest.json">v1/manifest.json</a></li><li><a href="v1/status.json">v1/status.json</a></li></ul></body>`,
   );
   log("done", JSON.stringify({ manifest, files }));
+  finished = true;
 }
+
+// If the event loop empties before main() finishes (a hung promise with no timers), Node would
+// exit with code 0 and nothing written. Treat that as a failure so the deploy is blocked.
+let finished = false;
+process.on("exit", (code) => {
+  if (!finished && code === 0) {
+    console.error("build exited before finishing (unsettled work)");
+    process.exitCode = 1;
+  }
+});
 
 main().catch((e) => {
   console.error(e);

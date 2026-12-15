@@ -36,7 +36,10 @@ const QUALITY_RANK = (q) => {
 const MAX_FAILS = 3; // consecutive failed runs before a previously-good stream is dropped
 const GRACE_MS = 48 * 3600 * 1000; // ...and only if it hasn't been OK within this window
 
-export async function buildChannels({ prevState = {}, concurrency = 64, limit = 0, log = console.log } = {}) {
+// Probe budget: a full run must always finish well inside the 50-minute job timeout.
+const PROBE_BUDGET_MS = Number(process.env.PROBE_BUDGET_MS || 25 * 60 * 1000);
+
+export async function buildChannels({ prevState = {}, concurrency = Number(process.env.PROBE_CONCURRENCY || 160), limit = 0, log = console.log } = {}) {
   const [streams, channels, feeds, logos, categories, countries, blocklist] = await Promise.all(
     ["streams", "channels", "feeds", "logos", "categories", "countries", "blocklist"].map((f) => getJson(`${API}/${f}.json`)),
   );
@@ -91,14 +94,26 @@ export async function buildChannels({ prevState = {}, concurrency = 64, limit = 
       notAlways: Array.isArray(s.labels) && s.labels.some((l) => /not 24\/7/i.test(l)),
     });
   }
-  if (limit) candidates = candidates.slice(0, limit);
+  // Test runs: spread the sample across the whole list so it is representative.
+  if (limit && candidates.length > limit) {
+    const step = candidates.length / limit;
+    candidates = Array.from({ length: limit }, (_, i) => candidates[Math.floor(i * step)]);
+  }
   log(`candidates after filtering: ${candidates.length}`);
 
   // 2. Probe every stream (bounded concurrency + per-request timeouts)
   const started = Date.now();
   let done = 0;
+  let skipped = 0;
   const results = await pool(candidates, concurrency, async (c) => {
-    const r = await probeStream(c.url, { userAgent: c.ua, referrer: c.ref });
+    // Out of budget: keep the previous verdict instead of probing (no state change).
+    if (Date.now() - started > PROBE_BUDGET_MS) {
+      skipped++;
+      const p = prevState[c.url];
+      if (++done % 2000 === 0) log(`probed ${done}/${candidates.length} (${Math.round((Date.now() - started) / 1000)}s, ${skipped} skipped)`);
+      return p ? { state: p.g ? "geo" : p.f ? "fail" : "ok", web: p.w === 1, reason: "SKIPPED", skipped: true } : { state: "fail", web: false, reason: "SKIPPED", skipped: true };
+    }
+    const r = await probeStream(c.url, { userAgent: c.ua, referrer: c.ref, deadlineMs: 10000 });
     if (++done % 2000 === 0) log(`probed ${done}/${candidates.length} (${Math.round((Date.now() - started) / 1000)}s)`);
     return r;
   });
@@ -113,7 +128,17 @@ export async function buildChannels({ prevState = {}, concurrency = 64, limit = 
     const r = results[i] || { state: "fail", web: false, reason: "PROBE_CRASH" };
     const prev = prevState[c.url] || { f: 0, ok: 0 };
     let status;
-    if (r.state === "ok") {
+    if (r.skipped) {
+      // Not checked this run: carry the previous record forward unchanged.
+      if (prevState[c.url]) nextState[c.url] = prevState[c.url];
+      if (!prevState[c.url] || r.state === "fail") {
+        stats.dropped++;
+        return;
+      }
+    }
+    if (r.skipped) {
+      status = r.state === "geo" ? "geo" : r.web ? "web" : "app";
+    } else if (r.state === "ok") {
       nextState[c.url] = { f: 0, ok: now, w: r.web ? 1 : 0 };
       status = r.web ? "web" : "app";
     } else if (r.state === "geo") {
@@ -192,6 +217,7 @@ export async function buildChannels({ prevState = {}, concurrency = 64, limit = 
   const hosts = new Set();
   for (const ch of out) for (const s of ch.streams) if (!s.web) try { hosts.add(new URL(s.url).host); } catch {}
 
+  stats.skipped = skipped;
   return { channels: out, categories: categoryList, countries: countryList, hosts: [...hosts].sort(), state: nextState, stats, probeSeconds: Math.round((Date.now() - started) / 1000) };
 }
 
